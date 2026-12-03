@@ -23,7 +23,7 @@ The package is named `typesafe-ai-rs`, imported as `typesafe_ai_rs`.
 Alternatively, install directly from the GitHub release:
 
 ```sh
-cargo add typesafe-ai-rs --git https://github.com/gilljon/typesafe-ai-rs --tag v0.1.0
+cargo add typesafe-ai-rs --git https://github.com/gilljon/typesafe-ai-rs --tag v0.2.0
 ```
 
 Rust 1.88 or newer is required.
