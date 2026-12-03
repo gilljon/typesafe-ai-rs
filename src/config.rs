@@ -8,6 +8,21 @@ use std::{fmt, time::Duration};
 /// Applications install their own logger; this library never installs a global logger.
 pub type LogLevel = log::LevelFilter;
 
+/// Request body compression.
+///
+/// Clients compress with zstd by default when the `zstd` Cargo feature is enabled,
+/// as it is by default. Gateways and other unofficial API hosts may not accept
+/// compressed requests; use [`Compression::None`] for those.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum Compression {
+    /// Send request bodies uncompressed.
+    None,
+    /// Compress request bodies of at least 1024 bytes with zstd.
+    /// Requires the `zstd` Cargo feature.
+    Zstd,
+}
+
 /// Per-call overrides. An omitted field inherits the client's setting.
 #[derive(Clone, Default)]
 pub struct RequestOptions {
@@ -42,6 +57,7 @@ pub(crate) struct ConfigBuilder {
     pub retry: RetryPolicy,
     pub headers: HeaderMap,
     pub log_level: Option<LogLevel>,
+    pub compression: Option<Compression>,
 }
 
 impl fmt::Debug for ConfigBuilder {
@@ -59,6 +75,7 @@ pub(crate) struct Config {
     pub retry: RetryPolicy,
     pub headers: HeaderMap,
     pub log_level: LogLevel,
+    pub compression: Compression,
 }
 
 impl fmt::Debug for Config {
@@ -88,13 +105,21 @@ pub(crate) fn validate_timeout(timeout: Duration) -> Result<(), Error> {
 
 impl ConfigBuilder {
     pub fn resolve(self) -> Result<Config, Error> {
+        // An explicit key never falls back to the environment, even when it is invalid.
         let key = self
             .api_key
             .or_else(|| env("TYPESAFE_API_KEY"))
-            .filter(|v| !v.trim().is_empty())
+            .map(|key| key.trim().to_owned())
+            .filter(|key| !key.is_empty())
             .ok_or_else(|| {
                 Error::Configuration("Pass an API key or set TYPESAFE_API_KEY".into())
             })?;
+        // The message never includes the key, so a mistyped credential is not logged.
+        if !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(Error::Configuration(
+                "API key must contain only printable ASCII characters without whitespace".into(),
+            ));
+        }
         let mut authorization = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}"))
             .map_err(|_| {
                 Error::Configuration("API key contains invalid HTTP header characters".into())
@@ -137,6 +162,16 @@ impl ConfigBuilder {
                 }
             },
         };
+        let compression = match self.compression {
+            Some(Compression::Zstd) if !cfg!(feature = "zstd") => {
+                return Err(Error::Configuration(
+                    "zstd compression requires the `zstd` Cargo feature".into(),
+                ))
+            }
+            Some(compression) => compression,
+            None if cfg!(feature = "zstd") => Compression::Zstd,
+            None => Compression::None,
+        };
         Ok(Config {
             authorization,
             base_url: url.as_str().trim_end_matches('/').to_owned(),
@@ -148,6 +183,7 @@ impl ConfigBuilder {
             retry: self.retry,
             headers: self.headers,
             log_level,
+            compression,
         })
     }
 }
@@ -156,6 +192,9 @@ impl ConfigBuilder {
 macro_rules! config_methods {
     () => {
         /// API key; defaults to `TYPESAFE_API_KEY`.
+        ///
+        /// Surrounding whitespace is removed. Empty keys and keys containing
+        /// whitespace, control, or non-ASCII characters are rejected.
         pub fn api_key(mut self, value: impl Into<String>) -> Self {
             self.config.api_key = Some(value.into());
             self
@@ -188,6 +227,12 @@ macro_rules! config_methods {
         /// Filter messages emitted through the application's `log` implementation.
         pub fn log_level(mut self, value: crate::LogLevel) -> Self {
             self.config.log_level = Some(value);
+            self
+        }
+        /// Request body compression; defaults to zstd when the `zstd` Cargo
+        /// feature is enabled.
+        pub fn compression(mut self, value: crate::Compression) -> Self {
+            self.config.compression = Some(value);
             self
         }
     };

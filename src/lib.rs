@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+mod assets;
 mod client;
 mod config;
 mod error;
@@ -10,8 +11,9 @@ mod types;
 #[cfg(feature = "blocking")]
 pub mod blocking;
 
+pub use assets::{Asset, AssetAttachment, Image};
 pub use client::{Client, ClientBuilder, Models};
-pub use config::{LogLevel, RequestOptions};
+pub use config::{Compression, LogLevel, RequestOptions};
 pub use error::{ApiError, ApiErrorKind, Error};
 pub use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 pub use reqwest::StatusCode;

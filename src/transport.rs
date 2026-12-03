@@ -1,28 +1,70 @@
 use crate::{
     config::{validate_timeout, Config},
-    ApiError, Error, HeaderMap, RawResponse, RequestOptions, RetryPolicy, VERSION,
+    ApiError, Compression, Error, HeaderMap, RawResponse, RequestOptions, RetryPolicy, VERSION,
 };
+use bytes::Bytes;
 use reqwest::{header, Method};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
+    fmt,
     time::{Duration, Instant},
 };
+
+// Bodies below this size fit in a single TCP segment, so compressing them
+// saves no round trips and only costs CPU.
+const MIN_COMPRESSED_BODY_LENGTH: usize = 1024;
+// Large bodies, such as ones with image assets, are truncated so that each
+// attempt logs a bounded line.
+const MAX_LOGGED_BODY_LENGTH: usize = 4096;
+
+/// A request body and the content type describing it.
+pub(crate) struct Payload {
+    pub content_type: header::HeaderValue,
+    pub body: Vec<u8>,
+}
+
+impl Payload {
+    pub fn json(body: Vec<u8>) -> Self {
+        Self {
+            content_type: header::HeaderValue::from_static("application/json"),
+            body,
+        }
+    }
+}
 
 pub(crate) struct Prepared {
     pub method: Method,
     pub url: String,
     pub headers: HeaderMap,
-    pub body: Option<Vec<u8>>,
+    /// The body as sent: compressed once, then shared by every attempt.
+    pub body: Option<Bytes>,
+    /// The body before compression, which is what debug logging shows.
+    logged_body: Option<Bytes>,
     pub timeout: Duration,
     pub retry: RetryPolicy,
+}
+
+#[cfg(feature = "zstd")]
+fn compress(body: &[u8]) -> Result<Vec<u8>, Error> {
+    zstd::bulk::compress(body, zstd::DEFAULT_COMPRESSION_LEVEL).map_err(|error| {
+        Error::InvalidRequest(format!("Cannot compress the request body: {error}"))
+    })
+}
+
+// Configuration resolution rejects zstd without the feature, so this is not reached.
+#[cfg(not(feature = "zstd"))]
+fn compress(_body: &[u8]) -> Result<Vec<u8>, Error> {
+    Err(Error::Configuration(
+        "zstd compression requires the `zstd` Cargo feature".into(),
+    ))
 }
 
 pub(crate) fn prepare(
     config: &Config,
     method: Method,
     path: &str,
-    body: Option<Value>,
+    payload: Option<Payload>,
     options: &RequestOptions,
 ) -> Result<Prepared, Error> {
     let timeout = options.timeout.unwrap_or(config.timeout);
@@ -53,24 +95,52 @@ pub(crate) fn prepare(
         ))
         .expect("valid target identifiers"),
     );
-    let body = body
-        .map(|body| serde_json::to_vec(&body))
-        .transpose()
-        .map_err(|e| Error::InvalidRequest(format!("Cannot encode request as JSON: {e}")))?;
-    if body.is_some() {
-        headers.insert(
-            header::CONTENT_TYPE,
-            header::HeaderValue::from_static("application/json"),
-        );
+    let (mut body, mut logged_body) = (None, None);
+    if let Some(payload) = payload {
+        headers.insert(header::CONTENT_TYPE, payload.content_type);
+        let plain = Bytes::from(payload.body);
+        let compressed = match config.compression {
+            Compression::Zstd if plain.len() >= MIN_COMPRESSED_BODY_LENGTH => {
+                headers.insert(
+                    header::CONTENT_ENCODING,
+                    header::HeaderValue::from_static("zstd"),
+                );
+                Some(Bytes::from(compress(&plain)?))
+            }
+            _ => None,
+        };
+        body = Some(compressed.unwrap_or_else(|| plain.clone()));
+        logged_body = Some(plain);
     }
     Ok(Prepared {
         method,
         url: format!("{}{path}", config.base_url),
         headers,
         body,
+        logged_body,
         timeout,
         retry,
     })
+}
+
+/// Encode a JSON request body.
+pub(crate) fn encode_json(body: &Value) -> Result<Vec<u8>, Error> {
+    serde_json::to_vec(body)
+        .map_err(|e| Error::InvalidRequest(format!("Cannot encode request as JSON: {e}")))
+}
+
+/// A body for debug logging, limited to its first `MAX_LOGGED_BODY_LENGTH` bytes.
+struct LoggedBody<'a>(&'a [u8]);
+
+impl fmt::Debug for LoggedBody<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let shown = &self.0[..self.0.len().min(MAX_LOGGED_BODY_LENGTH)];
+        write!(f, "{:?}", String::from_utf8_lossy(shown))?;
+        if shown.len() < self.0.len() {
+            write!(f, " (+{} bytes)", self.0.len() - shown.len())?;
+        }
+        Ok(())
+    }
 }
 
 impl Prepared {
@@ -145,7 +215,7 @@ impl Prepared {
         if config.log_level >= log::LevelFilter::Debug
             && log::log_enabled!(target: "typesafe_ai_rs", log::Level::Debug)
         {
-            log::debug!(target: "typesafe_ai_rs", "{} {} attempt={} headers={:?} body={:?}", self.method, self.url, u64::from(attempt) + 1, redact_headers(headers), self.body.as_ref().map(|b| String::from_utf8_lossy(b)));
+            log::debug!(target: "typesafe_ai_rs", "{} {} attempt={} headers={:?} body={:?}", self.method, self.url, u64::from(attempt) + 1, redact_headers(headers), self.logged_body.as_deref().map(LoggedBody));
         }
     }
 
@@ -156,7 +226,7 @@ impl Prepared {
         if config.log_level >= log::LevelFilter::Debug
             && log::log_enabled!(target: "typesafe_ai_rs", log::Level::Debug)
         {
-            log::debug!(target: "typesafe_ai_rs", "response headers={:?} body={:?}", redact_headers(&raw.headers), String::from_utf8_lossy(&raw.body));
+            log::debug!(target: "typesafe_ai_rs", "response headers={:?} body={:?}", redact_headers(&raw.headers), LoggedBody(&raw.body));
         }
     }
 }

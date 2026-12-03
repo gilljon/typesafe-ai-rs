@@ -2,12 +2,15 @@
 //!
 //! Use outside async runtimes, or inside `tokio::task::spawn_blocking`.
 use crate::{
+    assets::{self, AttachedAssets},
     config::{config_methods, Config, ConfigBuilder},
-    transport, Error, ListModelsResponse, RawResponse, RequestOptions, SystemOneRequest,
-    SystemOneResponse,
+    transport::{self, Payload},
+    types::decode_as,
+    AssetAttachment, Error, Image, ListModelsResponse, RawResponse, RequestOptions,
+    SystemOneRequest, SystemOneResponse,
 };
 use reqwest::Method;
-use serde_json::Value;
+use serde::de::DeserializeOwned;
 use std::time::Instant;
 
 /// Synchronous TypeSafe client with pooled HTTP connections.
@@ -15,6 +18,7 @@ use std::time::Instant;
 pub struct Client {
     config: Config,
     http: reqwest::blocking::Client,
+    attached: AttachedAssets,
 }
 
 /// Configure a blocking client using the same settings as the async client.
@@ -55,7 +59,11 @@ impl ClientBuilder {
                 .build()
                 .map_err(Error::Connection)?,
         };
-        Ok(Client { config, http })
+        Ok(Client {
+            config,
+            http,
+            attached: AttachedAssets::default(),
+        })
     }
 }
 impl Client {
@@ -85,30 +93,74 @@ impl Client {
         request: SystemOneRequest,
         options: RequestOptions,
     ) -> Result<SystemOneResponse, Error> {
-        let body = request.prepare(&self.config.model)?;
-        self.send(Method::POST, "/v1/systemone", Some(body), options, |raw| {
+        self.send_system_one(request, options, |raw| {
             SystemOneResponse::from_raw_with_log_level(raw, self.config.log_level)
         })
+    }
+    /// Evaluate questions and deserialize the whole response body as your own type.
+    ///
+    /// See [`crate::Client::system_one_as`].
+    pub fn system_one_as<T: DeserializeOwned>(
+        &self,
+        request: SystemOneRequest,
+    ) -> Result<T, Error> {
+        self.system_one_as_with_options(request, RequestOptions::default())
+    }
+    /// Like [`Self::system_one_as`], with per-call overrides.
+    pub fn system_one_as_with_options<T: DeserializeOwned>(
+        &self,
+        request: SystemOneRequest,
+        options: RequestOptions,
+    ) -> Result<T, Error> {
+        self.send_system_one(request, options, decode_as)
+    }
+    /// Attach images to calls made on this client, from any thread, until the
+    /// returned guard is dropped.
+    ///
+    /// See [`crate::Client::attach_assets`].
+    pub fn attach_assets<'a>(
+        &self,
+        assets: impl IntoIterator<Item = &'a Image>,
+    ) -> AssetAttachment {
+        self.attached.attach(assets)
     }
     /// Access model discovery.
     pub fn models(&self) -> Models<'_> {
         Models(self)
     }
 
+    fn send_system_one<T>(
+        &self,
+        request: SystemOneRequest,
+        options: RequestOptions,
+        decode: impl Fn(RawResponse) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        reject_cancellation(&options)?;
+        let encoded = request.encode(&self.config.model, &self.attached.snapshot())?;
+        let payload = if encoded.assets.is_empty() {
+            Payload::json(encoded.json)
+        } else {
+            assets::multipart(&encoded.json, &assets::resolve_blocking(&encoded.assets)?)
+        };
+        self.send(
+            Method::POST,
+            "/v1/systemone",
+            Some(payload),
+            options,
+            decode,
+        )
+    }
+
     fn send<T>(
         &self,
         method: Method,
         path: &str,
-        body: Option<Value>,
+        payload: Option<Payload>,
         options: RequestOptions,
         decode: impl Fn(RawResponse) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        if options.cancellation_token.is_some() {
-            return Err(Error::Configuration(
-                "Cancellation requires the async client".into(),
-            ));
-        }
-        let request = transport::prepare(&self.config, method, path, body, &options)?;
+        reject_cancellation(&options)?;
+        let request = transport::prepare(&self.config, method, path, payload, &options)?;
         let started = Instant::now();
         let mut attempt = 0;
         loop {
@@ -151,6 +203,15 @@ impl Client {
             }
         }
     }
+}
+
+fn reject_cancellation(options: &RequestOptions) -> Result<(), Error> {
+    if options.cancellation_token.is_some() {
+        return Err(Error::Configuration(
+            "Cancellation requires the async client".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Synchronous model discovery resource.

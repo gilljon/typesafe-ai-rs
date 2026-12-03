@@ -9,8 +9,13 @@ observable behaviors; those differences are listed explicitly below.
 
 | SDK | Package version | Source revision |
 | --- | --- | --- |
-| Python `typesafe-sdk` | `0.6.0` | [`420ef4ffb612d5a539a1e0f0fe883ff6770340af`](https://github.com/typesafe-ai/typesafe-sdk-python/tree/420ef4ffb612d5a539a1e0f0fe883ff6770340af) |
+| Python `typesafe-sdk` | `0.7.6` | [`023fdc925d740a6ab4a7a31488b75c90e6bd289e`](https://github.com/typesafe-ai/typesafe-sdk-python/tree/023fdc925d740a6ab4a7a31488b75c90e6bd289e) |
 | JavaScript `@typesafe-ai/sdk` | `0.6.0` | [`66880ccded6cb642dc1809620c2b108c33730214`](https://github.com/typesafe-ai/typesafe-sdk-js/tree/66880ccded6cb642dc1809620c2b108c33730214) |
+
+The Python audit was refreshed from 0.6.0 to 0.7.6 for crate version 0.2.0; the
+changes are listed under [Python 0.7 changes](#python-07-changes). The JavaScript
+SDK has since released 0.7.0, which has not been audited. Statements about
+JavaScript below describe 0.6.0.
 
 The source code and upstream test suites, rather than inferred API behavior, are
 the reference. Relevant public documentation:
@@ -22,7 +27,7 @@ the reference. Relevant public documentation:
 | Capability | Upstream contract |
 | --- | --- |
 | System One | `POST /v1/systemone` with `state`, `questions`, and resolved `model`. |
-| Models | `GET /v1/models`, whose wire body is `{ "models": [...] }`. There are no pagination, streaming, file upload, or model-retrieve resources in the audited SDKs. |
+| Models | `GET /v1/models`, whose wire body is `{ "models": [...] }`. There are no pagination, streaming, or model-retrieve resources in the audited SDKs. |
 | Noul questions | `type: "noul"`, optional instructions, optional `true`/`false` criterion descriptions. The answer contains a numeric `noul`. |
 | Choice questions | `type: "choice"`, optional instructions, labels mapped to criterion descriptions. The answer contains `choice`, `confidence`, and label-keyed `probabilities`. |
 | Score questions | `type: "score"`, optional instructions, an ordered rubric. The answer contains a possibly fractional `score`, `confidence`, `legend`, and score-keyed `probabilities`. |
@@ -32,8 +37,11 @@ the reference. Relevant public documentation:
 | Overrides | Client and per-request timeout, retry policy, custom headers, model selection, and extra request-body fields. |
 | Transport configuration | Python accepts a custom HTTP client or transport; JavaScript accepts a custom `fetch`. |
 
+Python 0.7 adds box questions, image assets, request compression, and typed
+response models to this surface; see [Python 0.7 changes](#python-07-changes).
+
 Python additionally supplies synchronous and asynchronous clients and grouped
-`nouls`, `choices`, and `scores` response views. JavaScript supplies promise methods
+`nouls`, `choices`, `scores`, and `boxes` response views. JavaScript supplies promise methods
 for raw responses and parsed data plus response metadata. Equivalent Rust
 capabilities need not reproduce Python context managers or JavaScript promise
 inheritance.
@@ -46,13 +54,17 @@ inheritance.
   `TYPESAFE_DEFAULT_MODEL`, and `TYPESAFE_LOG_LEVEL`.
 - The default API root is `https://api.typesafe.ai`; the default model is
   `jev-latest`. Trailing root slashes are removed before endpoint paths are appended.
-- An API key is required. Timeout values must be positive and finite. The default
-  timeout is ten seconds, with the timeout interpretation difference noted below.
+- An API key is required. Python removes surrounding whitespace from it and rejects
+  an empty key or one containing whitespace, control, or non-ASCII characters; an
+  invalid explicit key does not fall back to the environment. Timeout values must
+  be positive and finite. The default timeout is ten seconds, with the timeout
+  interpretation difference noted below.
 - Additional headers merge case-insensitively, with request headers overriding
   client defaults. Authentication and SDK identification headers remain protected.
 - Both endpoints send `Authorization: Bearer ...`, `Accept: application/json`,
   `User-Agent: typesafe-sdk/<version>`, `X-TypeSafe-SDK`, and `X-TypeSafe-Runtime`.
-  Requests with JSON bodies send `Content-Type: application/json`.
+  Requests with JSON bodies send `Content-Type: application/json`; requests with
+  assets send `multipart/form-data`.
 - `X-TypeSafe-Retry-Count` is absent on the initial attempt and is `1`, `2`, etc. on
   retries. Caller-supplied values must not impersonate the SDK attempt count.
 - JSON errors are decoded regardless of content type. Invalid JSON errors remain
@@ -82,7 +94,7 @@ abort error; Python propagates task cancellation. Dropping a Rust async future i
 an idiomatic cancellation mechanism, with an explicit cancellation token useful
 when the caller needs a cancellation result.
 
-| Behavior | Python 0.6.0 | JavaScript 0.6.0 |
+| Behavior | Python 0.7.6 | JavaScript 0.6.0 |
 | --- | --- | --- |
 | Timeout scope | HTTP operation timeout; custom HTTP timeout configuration supported. | Whole attempt, including response-body delivery; fresh timeout on each retry. |
 | Total retry budget | 30 s by default, optional. Stops before a retry whose next delay would reach/exceed the budget; does not forcibly interrupt the initial attempt. | No total budget. |
@@ -112,8 +124,10 @@ remains accessible. Python includes a sanitized endpoint and request ID in its
 displayed error; endpoint diagnostics must omit credentials, query, and fragment.
 
 Python validates required success fields and reports an invalid field path.
-`model`, `answers`, and the `usage` object are required; individual token counts
-may be absent or null. Python ignores unknown response fields and skips unknown
+`model` and the `usage` object are required; individual token counts may be absent
+or null. Python 0.6.0 also required `answers`. Python 0.7.6 treats a missing
+`answers` as empty, which its test suite does not cover; Rust continues to require
+it. Python ignores unknown response fields and skips unknown
 answer types with a warning, keeping the original raw body available. JavaScript
 trusts System One's declared response type and only explicitly validates the
 models wrapper. Rust should validate known answer variants and tolerate future
@@ -122,12 +136,12 @@ idiomatic alternative to discarding it.
 
 ## Other upstream differences
 
-| Capability | Python 0.6.0 | JavaScript 0.6.0 |
+| Capability | Python 0.7.6 | JavaScript 0.6.0 |
 | --- | --- | --- |
-| Score rubric validation | Requires at least one entry. Raw-question schema checks are intentionally minimal. | Requires an array with at least two entries before sending. |
+| Question validation | Score and choice criteria need at least one entry. A noul needs instructions or a described outcome, and its criteria must be an object. Other raw-question schema checks are left to the API. | Requires a score array with at least two entries before sending. |
 | Raw questions | Allows future nonempty question type strings and extra JSON fields. | Runtime forwarding works, but the public TypeScript union describes the three known types. |
-| Null state | Excluded by Python's public input type, though the encoder can represent it. | Explicitly supported by the public input type. |
-| Extra body fields | Shallow-merged after `state`, `model`, and `questions`; collisions replace those fields, including with null. | Extra request properties are forwarded, then the default model is filled when absent/null. |
+| Null state | Rejected before the request is sent. | Explicitly supported by the public input type. |
+| Extra body fields | Shallow-merged after `state`, `model`, `questions`, and `assets`; collisions replace those fields, including with null. An `assets` override means the request's assets are not read or uploaded. | Extra request properties are forwarded, then the default model is filled when absent/null. |
 | Score map keys | Decoded as integers. | JSON string keys, with TypeScript inference from the rubric. |
 | Missing request ID | Accessing the response property raises an SDK error. | An absent optional value. |
 | Resource lifetime | Explicit close/context-manager closes supplied HTTP clients too. | Managed by the runtime/fetch implementation. |
@@ -138,6 +152,56 @@ types, optional request IDs, and maps/iterators are appropriate language-specifi
 adaptations. TypeScript's compile-time inference of arbitrary question names and
 rubric keys is not a runtime API requirement; callers should still be able to
 deserialize known answer structures safely.
+
+## Python 0.7 changes
+
+Every entry of the Python changelog from 0.7.0 to 0.7.6, with what the Rust client
+does about it.
+
+| Python change | Version | Rust |
+| --- | --- | --- |
+| Serialization moved from `msgspec` to `pydantic`; `str` subclasses serialize as strings. | 0.7.0 | Not applicable. Rust uses serde. |
+| `response_model` on `system_one` returns a caller-defined Pydantic model. | 0.7.0 | `system_one_as::<T>()` deserializes the whole body as `T`. `SystemOneResponse::answers_as::<T>()` deserializes the answers and keeps the standard response, which corresponds to subclassing `SystemOneResponse`. |
+| The API key is validated early and kept out of logged exceptions. | 0.7.1 | The same key rules apply. Rust errors already printed a fixed message for transport failures, so there was nothing to redact. |
+| `http2` extra. | 0.7.2 | The `http2` Cargo feature enables reqwest's HTTP/2 support, which negotiates it with servers that offer it. |
+| Async client crash with `truststore<=0.10.4`. | 0.7.3 | Not applicable. |
+| More request validation checks. | 0.7.3 | The same checks: null state, empty choice criteria, and a noul with nothing to ask or with non-object criteria. |
+| Pooled connections are all kept alive for 30 seconds. | 0.7.3 | No change needed. reqwest keeps idle connections for 90 seconds, with no limit per host. |
+| Non-finite numbers are sent as the strings `"NaN"`, `"Infinity"`, and `"-Infinity"`. | 0.7.4, 0.7.6 | Different; see below. |
+| Request bodies are compressed with zstd by default. | 0.7.5 | The `zstd` Cargo feature, enabled by default, with the `Compression` client option. |
+| `Image` assets from bytes, paths, base64 text, and Pillow images. | 0.7.5 | `Image::from_bytes`, `from_path`, and `from_base64`. There is no counterpart to `from_pil`; encode the image to bytes first. |
+| `Box` questions and answers. | 0.7.5 | `BoxQuestion`, `BoxAnswer`, `BoxCoordinates`, and `boxes()`. |
+| `attach_assets` for referencing assets in text. | 0.7.5 | `SystemOneRequest::attach` for one request and `Client::attach_assets` for a scope. |
+| Debug logging truncates bodies to 4096 bytes. | 0.7.5 | The same limit. |
+
+Assets follow the Python wire format. The request's `assets` field maps each name
+to `{"type": "image", "part": "asset-N"}`. The body is `multipart/form-data` whose
+first part, `request`, is the JSON request, followed by one part per asset name,
+labeled `image/png` or `image/jpeg` from the file signature and
+`application/octet-stream` otherwise. An image under several names has a part per
+name but is read once. Named assets come first, then referenced images in order of
+appearance. An empty `assets` is omitted and the request stays JSON.
+
+Compression also follows Python: bodies of at least 1024 bytes, including multipart
+bodies, are compressed once and reused by every attempt with
+`Content-Encoding: zstd`. Without the capability, Python silently sends plain bodies
+by default and rejects an explicit `"zstd"`; Rust does the same with the `zstd`
+Cargo feature.
+
+Rust differs from Python 0.7.6 in these ways:
+
+| Area | Python 0.7.6 | Rust |
+| --- | --- | --- |
+| Images placed in content | An `Image` object inside the state or a question is discovered while the request is serialized, and sent automatically. | Content is `serde_json::Value`, where an image is only its reference string. The request must name or attach the image; otherwise the reference is sent as text, as Python does for an unattached reference in a string. |
+| Non-finite numbers | Sent as strings. | `serde_json::Value` cannot hold them: converting a non-finite `f64` yields `null`. Rust therefore never sends invalid JSON, but sends `null` where Python sends a string. |
+| Box type names | `Box`, and the answer's `box` attribute. | `BoxQuestion` and `BoxAnswer::coordinates`, since `Box` is a standard type and `box` a reserved word. The wire names are unchanged. |
+| Typed response field paths | Pydantic reports the missing field, such as `answers.spam.noul`. | serde reports a missing field at the object lacking it, such as `answers.spam`. Invalid values are located exactly. |
+| Asset reads in the async client | Concurrent, on worker threads. | Sequential, through `tokio::fs`. |
+| Upload part order | Follows the insertion order of the request body. | `serde_json` orders object keys, so referenced images may be numbered differently. Part numbers carry no meaning. |
+
+The official documentation describes image support as opt-in at the time of this
+audit, through a `TypeSafe-Danger-Zone-Images: true` request header. Neither SDK
+sends it automatically.
 
 ## Logging
 
@@ -166,8 +230,11 @@ where the upstream implementations differ:
 | Per-call retry | A complete policy replacement, as in Python. Rust struct update syntax makes inherited fields explicit. |
 | Timeout | Ten seconds for the complete request and response-body delivery, as in JavaScript. Supplied reqwest client settings remain available; SDK request timeout settings are authoritative. |
 | Cancellation | Explicit `CancellationToken` for async calls and native future cancellation. Blocking calls reject cancellation tokens. |
-| Input validation | Nonempty score arrays, as in Python. Raw choice criteria must be a map and raw score criteria an array; malformed shapes are rejected locally rather than forwarded. |
+| Input validation | Python's checks: a non-null state, nonempty score and choice criteria, and a noul with instructions or a described outcome. In addition, raw choice criteria must be a map and raw score criteria an array; malformed shapes are rejected locally rather than forwarded. |
 | JSON extension | `Question::Raw` supports future question types and fields. `extra_body` shallow-merges after standard fields, including null and collisions, as in Python. |
+| Assets | Images are named or attached explicitly, on the request or for a scope on the client. Clones of a client share its attachments. |
+| Compression | zstd by default through a default Cargo feature, as in Python where zstd is available. |
+| Typed responses | serde types take the place of Pydantic models. |
 | Response parsing | Required known fields are validated; optional usage counts accept missing/null; unknown answer variants are skipped and remain available in the original raw response. |
 | Score keys | Integer-keyed score maps, as in Python. |
 | HTTP metadata | Response structs retain status, headers, raw bytes, JSON/text access, and an optional request ID. Validation errors also retain the raw response. |
@@ -189,7 +256,7 @@ transport can still alter the final request.
 ## Verification scope
 
 The test suite checks parity with local HTTP-server tests covering request payloads,
-protected headers, both endpoints, all three answer types, raw metadata, errors,
+protected headers, both endpoints, all four answer types, raw metadata, errors,
 retry controls and server delays, cancellation, body-read timeouts, and concurrent
 requests. Response fixtures should include optional usage, unknown fields/types,
 malformed known fields, and extra-body null values. Blocking and async examples,
@@ -204,6 +271,18 @@ The HTTP suite includes both blocking endpoints, concurrent retries, interrupted
 response-body recovery, full-body timeouts, and cancellation before dispatch,
 during backoff, and during body delivery. These tests use local fixtures and TCP
 servers; no API key was available for a live service test.
+
+For crate version 0.2.0, the aggregate verification passed 33 unit tests, 12 asset
+integration tests, 5 configuration tests, 24 HTTP integration tests, the isolated
+logging test, and 9 documentation tests with all features enabled, along with
+Clippy, warning-free documentation, and tests with no default features and with
+the blocking client but without zstd. The asset suite decodes each multipart
+upload and checks its parts, content types, and bytes for named, attached, and
+client-attached images in both clients; the HTTP suite decompresses zstd bodies
+and checks that a retry resends the same bytes. Again no API key was available:
+image uploads, box questions, compressed requests, and HTTP/2 negotiation have
+not been exercised against the live service. Rust 1.88 compatibility is checked
+by CI rather than locally.
 
 Live API compatibility and registry publication are separate checks. Neither is
 implied by this source audit or by local mock-server tests.
