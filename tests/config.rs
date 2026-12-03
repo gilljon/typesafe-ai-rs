@@ -16,7 +16,12 @@ fn rejects_invalid_config_without_network() {
         ));
     }
     assert!(Client::builder().api_key("bad\nkey").build().is_err());
-    assert!(Client::builder().api_key("").build().is_err());
+    for key in ["", " \t\r\n ", "\0private", "private\0"] {
+        assert!(matches!(
+            Client::builder().api_key(key).build(),
+            Err(Error::Configuration(_))
+        ));
+    }
     assert!(Client::builder()
         .api_key("key")
         .timeout(Duration::ZERO)
@@ -35,6 +40,24 @@ fn rejects_invalid_config_without_network() {
         })
         .build()
         .is_err());
+}
+
+#[test]
+fn invalid_api_keys_are_rejected_without_exposing_the_credential() {
+    let credential = "ts_live_private";
+    for character in [
+        "\n", "\r", "\t", "\u{1f}", "\u{7f}", " ", "\u{e9}", "\u{200b}",
+    ] {
+        let error = Client::builder()
+            .api_key(format!("{credential}{character}suffix"))
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::Configuration(message) if message.contains("API key")),
+            "{character:?}: {error:?}"
+        );
+        assert!(!format!("{error} {error:?}").contains(credential));
+    }
 }
 
 #[test]
@@ -116,6 +139,13 @@ fn environment_probe() {
     } else {
         assert_eq!(client.base_url(), "https://env.example/api");
         assert_eq!(client.default_model(), "env-model");
+    }
+    // An invalid explicit key is an error rather than a fallback to the environment.
+    for key in ["", " \t\r\n ", "has space"] {
+        assert!(matches!(
+            Client::builder().api_key(key).build(),
+            Err(Error::Configuration(_))
+        ));
     }
     let explicit = Client::builder()
         .api_key("explicit")

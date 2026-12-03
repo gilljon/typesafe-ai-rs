@@ -1,10 +1,13 @@
 use crate::{
+    assets::{self, AttachedAssets},
     config::{config_methods, Config, ConfigBuilder},
-    transport, Error, ListModelsResponse, RawResponse, RequestOptions, SystemOneRequest,
-    SystemOneResponse,
+    transport::{self, Payload},
+    types::decode_as,
+    AssetAttachment, Error, Image, ListModelsResponse, RawResponse, RequestOptions,
+    SystemOneRequest, SystemOneResponse,
 };
 use reqwest::Method;
-use serde_json::Value;
+use serde::de::DeserializeOwned;
 use std::time::Instant;
 
 /// Asynchronous TypeSafe client. Clone it to share a pooled HTTP connection manager.
@@ -12,6 +15,7 @@ use std::time::Instant;
 pub struct Client {
     config: Config,
     http: reqwest::Client,
+    attached: AttachedAssets,
 }
 
 /// Construct an asynchronous client with environment fallbacks.
@@ -53,7 +57,11 @@ impl ClientBuilder {
                 .build()
                 .map_err(Error::Connection)?,
         };
-        Ok(Client { config, http })
+        Ok(Client {
+            config,
+            http,
+            attached: AttachedAssets::default(),
+        })
     }
 }
 
@@ -85,26 +93,105 @@ impl Client {
         request: SystemOneRequest,
         options: RequestOptions,
     ) -> Result<SystemOneResponse, Error> {
-        let body = request.prepare(&self.config.model)?;
-        self.send(Method::POST, "/v1/systemone", Some(body), options, |raw| {
+        self.send_system_one(request, options, |raw| {
             SystemOneResponse::from_raw_with_log_level(raw, self.config.log_level)
         })
         .await
+    }
+    /// Evaluate questions and deserialize the whole response body as your own type.
+    ///
+    /// This is the counterpart of the Python SDK's `response_model`. Only `T` is
+    /// validated, so the SDK's own response checks and HTTP metadata do not apply;
+    /// a mismatch is an [`Error::ResponseValidation`] locating the invalid field.
+    /// To keep the metadata and type only the answers, use
+    /// [`SystemOneResponse::answers_as`].
+    pub async fn system_one_as<T: DeserializeOwned>(
+        &self,
+        request: SystemOneRequest,
+    ) -> Result<T, Error> {
+        self.system_one_as_with_options(request, RequestOptions::default())
+            .await
+    }
+    /// Like [`Self::system_one_as`], with per-call overrides.
+    pub async fn system_one_as_with_options<T: DeserializeOwned>(
+        &self,
+        request: SystemOneRequest,
+        options: RequestOptions,
+    ) -> Result<T, Error> {
+        self.send_system_one(request, options, decode_as).await
+    }
+    /// Attach images to calls made on this client until the returned guard is dropped.
+    ///
+    /// While attached, each call sends every attached image whose
+    /// [reference](Image::reference) appears in its request. Clones of this client
+    /// share attachments. To attach an image to a single request instead, use
+    /// [`SystemOneRequest::attach`].
+    ///
+    /// ```no_run
+    /// use typesafe_ai_rs::{Client, Image, Noul, SystemOneRequest};
+    ///
+    /// # async fn example() -> Result<(), typesafe_ai_rs::Error> {
+    /// let client = Client::new()?;
+    /// let photo = Image::from_path("photos/product.png");
+    /// let attachment = client.attach_assets([&photo]);
+    /// let response = client
+    ///     .system_one(SystemOneRequest::new(
+    ///         format!("Product: {photo}"),
+    ///         [("damaged", Noul::new("Is the product damaged?"))],
+    ///     ))
+    ///     .await?;
+    /// drop(attachment);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn attach_assets<'a>(
+        &self,
+        assets: impl IntoIterator<Item = &'a Image>,
+    ) -> AssetAttachment {
+        self.attached.attach(assets)
     }
     /// Access model discovery.
     pub fn models(&self) -> Models<'_> {
         Models(self)
     }
 
+    async fn send_system_one<T>(
+        &self,
+        request: SystemOneRequest,
+        options: RequestOptions,
+        decode: impl Fn(RawResponse) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let encoded = request.encode(&self.config.model, &self.attached.snapshot())?;
+        let payload = if encoded.assets.is_empty() {
+            Payload::json(encoded.json)
+        } else {
+            // Reading image files is part of the call, so cancellation covers it too.
+            let resolved = tokio::select! {
+                biased;
+                _ = cancelled(&options) => return Err(Error::Cancelled),
+                resolved = assets::resolve(&encoded.assets) => resolved?,
+            };
+            assets::multipart(&encoded.json, &resolved)
+        };
+        self.send(
+            Method::POST,
+            "/v1/systemone",
+            Some(payload),
+            options,
+            decode,
+        )
+        .await
+    }
+
     async fn send<T>(
         &self,
         method: Method,
         path: &str,
-        body: Option<Value>,
+        payload: Option<Payload>,
         options: RequestOptions,
         decode: impl Fn(RawResponse) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let request = transport::prepare(&self.config, method, path, body, &options)?;
+        let request = transport::prepare(&self.config, method, path, payload, &options)?;
         let started = Instant::now();
         let mut attempt = 0;
         loop {

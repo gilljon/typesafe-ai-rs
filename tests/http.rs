@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -13,8 +14,8 @@ use tokio::{
     sync::{oneshot, Notify},
 };
 use typesafe_ai_rs::{
-    ApiErrorKind, CancellationToken, Choice, Client, Error, HeaderMap, LogLevel, Noul, Question,
-    RequestOptions, RetryPolicy, Score, SystemOneRequest,
+    ApiErrorKind, BoxQuestion, CancellationToken, Choice, Client, Compression, Error, HeaderMap,
+    LogLevel, Noul, NoulAnswer, Question, RequestOptions, RetryPolicy, Score, SystemOneRequest,
 };
 use wiremock::{
     matchers::{method, path},
@@ -185,6 +186,288 @@ async fn extra_body_can_shallow_override_standard_fields_and_preserve_null() {
 }
 
 #[tokio::test]
+async fn box_questions_are_sent_and_box_answers_are_decoded() {
+    let server = MockServer::start().await;
+    Mock::given(path("/v1/systemone"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "jev-preview",
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+            "answers": {
+                "dog": {"type": "box", "box": {"top": 0.2, "bottom": 0.66, "left": 0.19, "right": 0.68},
+                    "confidence": 0.9, "extra": {"k": [1.0]}},
+                "cat": {"type": "box", "box": {"top": 0.0, "bottom": 1.0, "left": 0.0, "right": 1.0},
+                    "confidence": null}
+            }
+        })))
+        .mount(&server)
+        .await;
+    let questions: [(&str, Question); 3] = [
+        ("dog", BoxQuestion::new("The dog").into()),
+        ("cat", BoxQuestion::default().into()),
+        (
+            "raw",
+            json!({"type": "box", "instructions": {"find": "the bird"}}).into(),
+        ),
+    ];
+    let response = client(&server.uri())
+        .system_one(SystemOneRequest::new("A photo", questions).model("jev-preview"))
+        .await
+        .unwrap();
+    let boxes = response.boxes();
+    assert_eq!(boxes.len(), 2);
+    assert_eq!(boxes["dog"].coordinates.top, 0.2);
+    assert_eq!(boxes["dog"].coordinates.bottom, 0.66);
+    assert_eq!(boxes["dog"].coordinates.left, 0.19);
+    assert_eq!(boxes["dog"].coordinates.right, 0.68);
+    assert_eq!(boxes["dog"].confidence, Some(0.9));
+    assert_eq!(boxes["cat"].confidence, None);
+    assert!(response.nouls().is_empty());
+    // Unmodeled answer fields remain available through the raw response.
+    assert_eq!(
+        response.raw_http_response.json().unwrap()["answers"]["dog"]["extra"]["k"][0],
+        1.0
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests[0].body_json::<Value>().unwrap(),
+        json!({
+            "state": "A photo", "model": "jev-preview",
+            "questions": {
+                "dog": {"type": "box", "instructions": "The dog"},
+                "cat": {"type": "box"},
+                "raw": {"type": "box", "instructions": {"find": "the bird"}}
+            }
+        })
+    );
+}
+
+#[derive(Debug, Deserialize)]
+struct BillingAnswers {
+    billing: NoulAnswer,
+}
+
+#[derive(Debug, Deserialize)]
+struct BillingResponse {
+    model: String,
+    answers: BillingAnswers,
+}
+
+#[tokio::test]
+async fn responses_decode_as_caller_types_and_keep_api_and_validation_errors() {
+    let server = MockServer::start().await;
+    Mock::given(path("/ok/v1/systemone"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(system_one_body()))
+        .mount(&server)
+        .await;
+    Mock::given(path("/invalid/v1/systemone"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"model": "test", "answers": {"billing": {"type": "noul", "noul": "0.9"}}}))
+                .insert_header("x-typesafe-request-id", "req-invalid"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(path("/error/v1/systemone"))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .set_body_json(json!({"detail": "Invalid request"}))
+                .insert_header("x-typesafe-request-id", "req-error"),
+        )
+        .mount(&server)
+        .await;
+
+    let known: BillingResponse = client(&format!("{}/ok", server.uri()))
+        .system_one_as(system_one_request())
+        .await
+        .unwrap();
+    assert_eq!(known.model, "jev-latest");
+    assert_eq!(known.answers.billing.noul, 0.9);
+    // The same answers type works on the standard response, which keeps HTTP metadata.
+    let response = client(&format!("{}/ok", server.uri()))
+        .system_one(system_one_request())
+        .await
+        .unwrap();
+    assert_eq!(
+        response
+            .answers_as::<BillingAnswers>()
+            .unwrap()
+            .billing
+            .noul,
+        0.9
+    );
+
+    let error = client(&format!("{}/invalid", server.uri()))
+        .system_one_as_with_options::<BillingResponse>(
+            system_one_request(),
+            RequestOptions {
+                retry: Some(fast_retry(3)),
+                ..RequestOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.request_id(), Some("req-invalid"));
+    assert!(
+        matches!(&error, Error::ResponseValidation { field_path, .. } if field_path == "answers.billing.noul"),
+        "{error:?}"
+    );
+
+    let error = client(&format!("{}/error", server.uri()))
+        .system_one_as::<BillingResponse>(system_one_request())
+        .await
+        .unwrap_err();
+    let api = error.as_api_error().unwrap();
+    assert_eq!(api.kind(), ApiErrorKind::BadRequest);
+    assert_eq!(api.message(), "Invalid request");
+    assert_eq!(error.request_id(), Some("req-error"));
+    // A malformed success is not retried, so each endpoint was called once per request.
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
+}
+
+async fn compression_server() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(path("/v1/systemone"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(system_one_body()))
+        .mount(&server)
+        .await;
+    Mock::given(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(models_body()))
+        .mount(&server)
+        .await;
+    server
+}
+
+fn large_request() -> SystemOneRequest {
+    // The state alone reaches the 1024-byte compression threshold.
+    SystemOneRequest::new("x".repeat(1024), [("billing", Noul::new("Is it billing?"))])
+}
+
+#[tokio::test]
+async fn compression_can_be_disabled_and_never_applies_to_small_or_empty_bodies() {
+    let server = compression_server().await;
+    let uncompressed = Client::builder()
+        .api_key("test-key")
+        .base_url(server.uri())
+        .compression(Compression::None)
+        .build()
+        .unwrap();
+    uncompressed.system_one(large_request()).await.unwrap();
+    // The default client leaves a small body and a bodyless request alone.
+    let default = Client::builder()
+        .api_key("test-key")
+        .base_url(server.uri())
+        .build()
+        .unwrap();
+    default.system_one(system_one_request()).await.unwrap();
+    default.models().list().await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    for request in &requests {
+        assert!(!request.headers.contains_key("content-encoding"));
+    }
+    assert_eq!(
+        requests[0].body_json::<Value>().unwrap()["state"],
+        "x".repeat(1024)
+    );
+    assert!(requests[2].body.is_empty());
+}
+
+#[cfg(feature = "zstd")]
+#[tokio::test]
+async fn large_bodies_are_compressed_with_zstd_by_default_and_reused_on_retry() {
+    let server = MockServer::start().await;
+    let count = Arc::new(AtomicUsize::new(0));
+    let attempts = count.clone();
+    Mock::given(path("/v1/systemone"))
+        .respond_with(move |_: &wiremock::Request| {
+            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(503)
+            } else {
+                ResponseTemplate::new(200).set_body_json(system_one_body())
+            }
+        })
+        .mount(&server)
+        .await;
+    for compression in [None, Some(Compression::Zstd)] {
+        let mut builder = Client::builder()
+            .api_key("test-key")
+            .base_url(server.uri())
+            .retry(fast_retry(1));
+        if let Some(compression) = compression {
+            builder = builder.compression(compression);
+        }
+        builder
+            .build()
+            .unwrap()
+            .system_one(large_request())
+            .await
+            .unwrap();
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    for request in &requests {
+        assert_eq!(request.headers["content-encoding"], "zstd");
+        assert_eq!(request.headers["content-type"], "application/json");
+        assert!(request.body.len() < 1024);
+        let body: Value =
+            serde_json::from_slice(&zstd::decode_all(&request.body[..]).unwrap()).unwrap();
+        assert_eq!(body["state"], "x".repeat(1024));
+        assert_eq!(body["model"], "jev-latest");
+    }
+    // The retry sends the bytes compressed for the first attempt.
+    assert_eq!(requests[0].body, requests[1].body);
+    assert_eq!(requests[1].headers["x-typesafe-retry-count"], "1");
+}
+
+#[cfg(not(feature = "zstd"))]
+#[tokio::test]
+async fn without_the_zstd_feature_bodies_are_plain_and_zstd_is_rejected() {
+    let server = compression_server().await;
+    client(&server.uri())
+        .system_one(large_request())
+        .await
+        .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    assert!(!requests[0].headers.contains_key("content-encoding"));
+    let error = Client::builder()
+        .api_key("test-key")
+        .compression(Compression::Zstd)
+        .build()
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::Configuration(message) if message.contains("`zstd` Cargo feature")),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn api_keys_are_sent_without_surrounding_whitespace() {
+    let server = compression_server().await;
+    for key in [
+        "test-key",
+        "\ntest-key\n",
+        "\r\ntest-key\r\n",
+        " \t\r\n test-key \t\r\n ",
+    ] {
+        Client::builder()
+            .api_key(key)
+            .base_url(server.uri())
+            .build()
+            .unwrap()
+            .models()
+            .list()
+            .await
+            .unwrap();
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 4);
+    for request in &requests {
+        assert_eq!(request.headers["authorization"], "Bearer test-key");
+    }
+}
+
+#[tokio::test]
 async fn malformed_success_retains_raw_response_and_reports_the_bad_field() {
     let server = MockServer::start().await;
     let mut malformed = system_one_body();
@@ -246,6 +529,16 @@ async fn invalid_question_sets_fail_before_a_network_request() {
         SystemOneRequest::new("text", std::iter::empty::<(&str, Question)>()),
         SystemOneRequest::new("text", [("score", Score::new(Vec::<Value>::new()))]),
         SystemOneRequest::new("text", [("raw", json!({"instructions": "Missing type"}))]),
+        SystemOneRequest::new(Value::Null, [("spam", Noul::new("Spam?"))]),
+        SystemOneRequest::new("text", [("spam", Noul::default())]),
+        SystemOneRequest::new(
+            "text",
+            [("label", Choice::new(std::iter::empty::<(&str, Value)>()))],
+        ),
+        SystemOneRequest::new(
+            "text",
+            [("raw", json!({"type": "noul", "criteria": "spam"}))],
+        ),
     ] {
         assert!(matches!(
             client.system_one(request).await,

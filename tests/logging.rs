@@ -22,6 +22,9 @@ impl log::Log for CaptureLogger {
 
 static LOGGER: CaptureLogger = CaptureLogger(Mutex::new(Vec::new()));
 
+// Mirrors the SDK's limit on the body bytes shown in one debug message.
+const MAX_LOGGED_BODY_LENGTH: usize = 4096;
+
 // A separate test binary keeps the process-global logger isolated from other
 // integration suites and application logger configuration.
 #[tokio::test]
@@ -108,5 +111,42 @@ async fn client_log_filter_silences_unknown_answers_and_debug_redacts_wire_secre
         "response-header-secret",
     ] {
         assert!(!logs.contains(secret), "debug logging exposed {secret}");
+    }
+
+    // Large bodies, such as ones with image assets, are logged up to a fixed
+    // length. The request is logged as written, before any compression.
+    LOGGER.0.lock().unwrap().clear();
+    let response = json!({
+        "model": "jev-latest", "usage": {}, "padding": "r".repeat(10_000),
+        "answers": {"q": {"type": "noul", "noul": 0.9}}
+    });
+    Mock::given(path("/large/v1/systemone"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response.clone()))
+        .mount(&server)
+        .await;
+    let request = SystemOneRequest::new("s".repeat(10_000), [("q", Noul::new("Question?"))]);
+    let request_length = serde_json::to_vec(&request.prepare("jev-latest").unwrap())
+        .unwrap()
+        .len();
+    let response_length = serde_json::to_vec(&response).unwrap().len();
+    Client::builder()
+        .api_key("sdk-log-secret")
+        .base_url(format!("{}/large", server.uri()))
+        .log_level(LogLevel::Debug)
+        .build()
+        .unwrap()
+        .system_one(request)
+        .await
+        .unwrap();
+    let logs = LOGGER.0.lock().unwrap().clone();
+    let truncated = |length: usize| format!("\" (+{} bytes)", length - MAX_LOGGED_BODY_LENGTH);
+    let logged = |marker: &str, omitted: &str| {
+        logs.iter()
+            .any(|line| line.contains(marker) && line.contains(omitted))
+    };
+    assert!(logged(&"s".repeat(64), &truncated(request_length)));
+    assert!(logged(&"r".repeat(64), &truncated(response_length)));
+    for line in &logs {
+        assert!(line.len() < MAX_LOGGED_BODY_LENGTH * 2, "{}", line.len());
     }
 }
